@@ -28,6 +28,7 @@ from .models import (
     NotificationProvider,
     NotificationStatus,
     PaymentExemptionReason,
+    PaymentExemptPerson,
     PaymentProvider,
     PaymentTransaction,
     PaymentTransactionStatus,
@@ -47,7 +48,7 @@ from .push_notifications import InvalidPushTokenError
 from .services import generate_recurring_reservations, send_pending_push_notifications
 
 
-class ReservationBusinessRulesTests(APITestCase):
+class ReservationTestBase(APITestCase):
     def setUp(self):
         cache.clear()
         self.User = get_user_model()
@@ -130,6 +131,8 @@ class ReservationBusinessRulesTests(APITestCase):
             "notes": "Reserva de test",
         }
 
+
+class ReservationBusinessRulesTests(ReservationTestBase):
     def test_create_valid_singles_reservation(self):
         response = self.client.post(reverse("reservation-list"), self._reservation_payload(), format="json")
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
@@ -2397,6 +2400,98 @@ class ReservationBusinessRulesTests(APITestCase):
         self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
         self.assertEqual(detail_response.data["id"], self.admin.id)
         self.assertEqual(detail_response.data["username"], "admin")
+
+
+class PaymentExemptPersonTests(ReservationTestBase):
+    """Datos ficticios: los DNI reales se cargan solo desde el admin."""
+
+    def setUp(self):
+        super().setUp()
+        self.person = PaymentExemptPerson.objects.create(
+            dni="11222333", first_name="Tomás", last_name="Núñez"
+        )
+
+    def _create(self, *players, **kwargs):
+        payload = self._reservation_payload(
+            players=[
+                {"first_name": "Jugador", "last_name": last_name, "is_member": True, "dni": dni}
+                for last_name, dni in players
+            ],
+            **kwargs,
+        )
+        return self.client.post(reverse("reservation-list"), payload, format="json")
+
+    def test_only_the_registered_player_is_free(self):
+        response = self._create(("nunez", "11.222.333"), ("Perez", "20333444"))
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["total_price"], "4000.00")
+        self.assertEqual(response.data["payment_status"], ReservationPaymentStatus.PENDING_PAYMENT)
+        exempt, paying = response.data["players"]
+        self.assertTrue(exempt["is_payment_exempt"])
+        self.assertTrue(exempt["payment_exempted_by_dni"])
+        self.assertEqual(exempt["payment_exemption_reason"], PaymentExemptionReason.CLUB_PLAYER)
+        self.assertFalse(paying["is_payment_exempt"])
+        self.assertNotIn("dni", exempt)
+
+    def test_mismatch_inactive_or_expired_is_charged_without_revealing_it(self):
+        cases = {
+            "apellido": ({}, "Perez", "11222333"),
+            "dni": ({}, "Nunez", "11222334"),
+            "sin dni": ({}, "Nunez", ""),
+            "inactivo": ({"active": False}, "Nunez", "11222333"),
+            "vencido": ({"valid_until": self.base_date - timedelta(days=1)}, "Nunez", "11222333"),
+        }
+        for name, (changes, last_name, dni) in cases.items():
+            with self.subTest(name):
+                PaymentExemptPerson.objects.filter(id=self.person.id).update(
+                    **{"active": True, "valid_until": None, **changes}
+                )
+                response = self._create((last_name, dni), ("Gomez", ""))
+                self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+                self.assertEqual(response.data["total_price"], "8000.00")
+                self.assertFalse(any(p["is_payment_exempt"] for p in response.data["players"]))
+                Reservation.objects.update(status=ReservationStatus.CANCELLED)
+
+    def test_same_dni_exempts_a_single_player(self):
+        response = self._create(("Nunez", "11222333"), ("Nunez", "11222333"))
+        self.assertEqual(response.data["total_price"], "4000.00")
+
+    def test_reservation_with_nothing_to_pay_is_paid(self):
+        PaymentExemptPerson.objects.create(dni="22333444", first_name="Ana", last_name="Gomez")
+        response = self._create(("Nunez", "11222333"), ("Gomez", "22333444"))
+        self.assertEqual(response.data["total_price"], "0.00")
+        self.assertEqual(response.data["payment_status"], ReservationPaymentStatus.PAID)
+        self.assertTrue(response.data["is_paid"])
+        self.assertEqual(PaymentTransaction.objects.count(), 0)
+
+    def test_invalid_dni_is_rejected(self):
+        response = self._create(("Nunez", "123"), ("Gomez", ""))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_admin_can_remove_dni_exemption(self):
+        response = self._create(("Nunez", "11222333"), ("Gomez", ""))
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.patch(
+            reverse(
+                "reservation-set-player-payment-exemption",
+                args=[response.data["id"], response.data["players"][0]["id"]],
+            ),
+            {"is_exempt": False},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["total_price"], "8000.00")
+        self.assertFalse(response.data["players"][0]["payment_exempted_by_dni"])
+
+    def test_django_admin_normalizes_dni(self):
+        superuser = self.User.objects.create_superuser(username="root", password="root123")
+        self.client.force_login(superuser)
+        url = reverse("admin:reservations_paymentexemptperson_add")
+        data = {"first_name": "Ana", "last_name": "Gomez", "reason": "club_player", "active": "on"}
+        self.assertEqual(self.client.post(url, {**data, "dni": "22.333.444"}).status_code, 302)
+        self.assertTrue(PaymentExemptPerson.objects.filter(dni="22333444").exists())
+        self.assertEqual(self.client.post(url, {**data, "dni": "22-333-444"}).status_code, 200)
 
 
 class BlockedSlotEndpointTests(APITestCase):

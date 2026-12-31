@@ -1,6 +1,7 @@
 from django import forms
 from django.contrib import admin
 from django.utils import timezone
+from rest_framework import serializers
 
 from .models import (
     BlockedSlot,
@@ -10,6 +11,7 @@ from .models import (
     DayOfWeek,
     NotificationDevice,
     NotificationLog,
+    PaymentExemptPerson,
     PaymentTransaction,
     PriceRule,
     RecurringReservationRule,
@@ -22,6 +24,7 @@ from .services import (
     cancel_reservation_by_admin,
     deactivate_recurring_rule,
     delete_recurring_rule_and_cancel_future_classes,
+    normalize_dni,
 )
 
 
@@ -187,6 +190,26 @@ class PriceRuleAdmin(admin.ModelAdmin):
                 )
                 created_count += 1
         self.message_user(request, f"New price rows created for today: {created_count}.")
+
+
+class PaymentExemptPersonAdminForm(forms.ModelForm):
+    class Meta:
+        model = PaymentExemptPerson
+        fields = "__all__"
+
+    def clean_dni(self):
+        try:
+            return normalize_dni(self.cleaned_data["dni"])
+        except serializers.ValidationError as exc:
+            raise forms.ValidationError([str(message) for message in exc.detail])
+
+
+@admin.register(PaymentExemptPerson)
+class PaymentExemptPersonAdmin(admin.ModelAdmin):
+    form = PaymentExemptPersonAdminForm
+    list_display = ("last_name", "first_name", "dni", "reason", "active", "valid_until")
+    list_filter = ("active", "reason")
+    search_fields = ("last_name", "first_name", "dni")
 
 
 admin.site.register(ReservationPlayer)

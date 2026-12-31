@@ -145,6 +145,13 @@ Respuesta 201 incluye:
 - `status`
 - `total_price`
 - `players[].price_applied`
+- `players[].is_payment_exempt`
+- `players[].payment_exempted_by_dni`
+
+`players[].dni` es opcional (7 u 8 numeros, con o sin puntos). Si el DNI y el apellido coinciden con
+una "persona sin cargo" activa del admin, ese jugador queda exento y su importe no suma a
+`total_price`. Si no coinciden se cobra normalmente, sin informarlo. El DNI no se guarda en la
+reserva ni se devuelve. Si no queda nada por cobrar, la reserva nace con `payment_status: "paid"`.
 
 ## 4.2 Solicitar cancelacion (publico)
 

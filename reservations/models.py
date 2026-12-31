@@ -343,6 +343,39 @@ class Reservation(TimestampedModel):
         return max(remaining, 0)
 
 
+class PaymentExemptPerson(TimestampedModel):
+    """Persona a la que no se le cobra su parte cuando carga su DNI al reservar."""
+
+    dni = models.CharField("DNI", max_length=20, unique=True, help_text="Con o sin puntos.")
+    first_name = models.CharField("nombre", max_length=100)
+    last_name = models.CharField(
+        "apellido",
+        max_length=100,
+        help_text="Debe coincidir con el apellido cargado en la reserva (sin importar mayusculas ni tildes).",
+    )
+    reason = models.CharField(
+        "motivo",
+        max_length=20,
+        choices=PaymentExemptionReason.choices,
+        default=PaymentExemptionReason.CLUB_PLAYER,
+    )
+    active = models.BooleanField("activo", default=True)
+    valid_until = models.DateField(
+        "valido hasta",
+        null=True,
+        blank=True,
+        help_text="Ultimo dia de juego sin cargo. Vacio: sin vencimiento.",
+    )
+
+    class Meta:
+        ordering = ("last_name", "first_name")
+        verbose_name = "persona sin cargo"
+        verbose_name_plural = "personas sin cargo"
+
+    def __str__(self) -> str:
+        return f"{self.first_name} {self.last_name}"
+
+
 class ReservationPlayer(TimestampedModel):
     reservation = models.ForeignKey(
         Reservation,
@@ -367,6 +400,7 @@ class ReservationPlayer(TimestampedModel):
         related_name="payment_exempted_reservation_players",
     )
     payment_exempted_at = models.DateTimeField(null=True, blank=True)
+    payment_exempted_by_dni = models.BooleanField(default=False)
 
     class Meta:
         ordering = ("id",)

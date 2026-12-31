@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import logging
 import re
+import unicodedata
 from uuid import uuid4
 
 from django.db import OperationalError, transaction
@@ -29,6 +30,7 @@ from .models import (
     NotificationLog,
     NotificationProvider,
     NotificationStatus,
+    PaymentExemptPerson,
     PaymentProvider,
     PaymentTransaction,
     PaymentTransactionStatus,
@@ -56,6 +58,7 @@ NORMAL_RESERVATION_MINUTES = 90
 CLASS_RESERVATION_MINUTES = 60
 SAME_DAY_RESERVATION_MIN_ADVANCE_MINUTES = 45
 RECURRING_GENERATION_RETRY_ATTEMPTS = 3
+DNI_RE = re.compile(r"^\d{7,8}$")
 PAYMENT_REFERENCE_RE = re.compile(r"^TENIS-RESERVA-(?P<reservation_id>\d+)-")
 
 DAY_OF_WEEK_BY_INDEX = {
@@ -85,6 +88,7 @@ class PlayerPricingResult:
     last_name: str
     is_member: bool
     price_applied: Decimal
+    exemption_reason: str = ""
 
 
 def combine_local_datetime(target_date: date, target_time: time) -> datetime:
@@ -349,13 +353,54 @@ def send_pending_push_notifications(log_ids: list[int] | None = None, limit: int
     return {"sent": sent, "failed": failed, "skipped": skipped}
 
 
+def normalize_dni(value: str) -> str:
+    """Devuelve el DNI solo con digitos; vacio si no se informo."""
+    dni = re.sub(r"[\s.\-]", "", value or "")
+    if dni and not DNI_RE.match(dni):
+        raise serializers.ValidationError("El DNI debe tener 7 u 8 numeros.")
+    return dni
+
+
+def _normalize_name(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value or "")
+    without_accents = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return " ".join(without_accents.casefold().split())
+
+
+def get_payment_exemption_reasons(players: list[dict], target_date: date) -> list[str]:
+    """Motivo de exencion de cada jugador segun su DNI, o vacio si paga.
+
+    Exige DNI y apellido. Si no coinciden se cobra normalmente y sin avisar, para no
+    revelar que DNIs estan registrados. Cada DNI exime a un solo jugador por reserva.
+    """
+    dnis = {player["dni"] for player in players if player.get("dni")}
+    if not dnis:
+        return [""] * len(players)
+    people = {
+        person.dni: person
+        for person in PaymentExemptPerson.objects.filter(dni__in=dnis, active=True).filter(
+            Q(valid_until__isnull=True) | Q(valid_until__gte=target_date)
+        )
+    }
+    reasons = []
+    for player in players:
+        person = people.get(player.get("dni") or "")
+        if person and _normalize_name(person.last_name) == _normalize_name(player["last_name"]):
+            reasons.append(person.reason)
+            del people[person.dni]
+        else:
+            reasons.append("")
+    return reasons
+
+
 def calculate_players_prices(
     game_mode: str, players: list[dict], target_date: date
 ) -> tuple[list[PlayerPricingResult], Decimal]:
     validate_players_for_game_mode(game_mode=game_mode, players=players)
     result: list[PlayerPricingResult] = []
     total_price = Decimal("0.00")
-    for player in players:
+    exemption_reasons = get_payment_exemption_reasons(players=players, target_date=target_date)
+    for player, exemption_reason in zip(players, exemption_reasons):
         player_type = PlayerType.MEMBER if player["is_member"] else PlayerType.NON_MEMBER
         price_rule = get_active_price_rule(
             game_mode=game_mode,
@@ -368,9 +413,11 @@ def calculate_players_prices(
                 last_name=player["last_name"],
                 is_member=player["is_member"],
                 price_applied=price_rule.price,
+                exemption_reason=exemption_reason,
             )
         )
-        total_price += price_rule.price
+        if not exemption_reason:
+            total_price += price_rule.price
     return result, total_price
 
 
@@ -695,6 +742,8 @@ def create_reservation(data: dict, created_by=None) -> Reservation:
         target_date=start_datetime.date(),
     )
 
+    now = timezone.now()
+    nothing_to_pay = total_price == 0 and any(player.exemption_reason for player in priced_players)
     reservation = Reservation.objects.create(
         court=court,
         reservation_type=ReservationType.NORMAL,
@@ -705,7 +754,11 @@ def create_reservation(data: dict, created_by=None) -> Reservation:
         end_datetime=end_datetime,
         status=ReservationStatus.CONFIRMED,
         total_price=total_price,
-        payment_status=ReservationPaymentStatus.PENDING_PAYMENT,
+        payment_status=(
+            ReservationPaymentStatus.PAID if nothing_to_pay else ReservationPaymentStatus.PENDING_PAYMENT
+        ),
+        is_paid=nothing_to_pay,
+        paid_at=now if nothing_to_pay else None,
         payment_expires_at=get_payment_expiration_datetime(),
         notes=data.get("notes", ""),
         created_by=created_by if getattr(created_by, "is_authenticated", False) else None,
@@ -720,6 +773,10 @@ def create_reservation(data: dict, created_by=None) -> Reservation:
                 last_name=player.last_name,
                 is_member=player.is_member,
                 price_applied=player.price_applied,
+                is_payment_exempt=bool(player.exemption_reason),
+                payment_exemption_reason=player.exemption_reason,
+                payment_exempted_at=now if player.exemption_reason else None,
+                payment_exempted_by_dni=bool(player.exemption_reason),
             )
             for player in priced_players
         ]
@@ -1202,12 +1259,14 @@ def set_player_payment_exemption(
         player.payment_exemption_reason = ""
         player.payment_exempted_by = None
         player.payment_exempted_at = None
+    player.payment_exempted_by_dni = False
     player.save(
         update_fields=(
             "is_payment_exempt",
             "payment_exemption_reason",
             "payment_exempted_by",
             "payment_exempted_at",
+            "payment_exempted_by_dni",
             "updated_at",
         )
     )

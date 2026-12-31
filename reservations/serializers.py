@@ -36,6 +36,7 @@ from .services import (
     create_reservation_payment_link,
     create_reservation,
     get_schedule_for_date,
+    normalize_dni,
     register_cash_payment,
     register_qr_transfer_payment,
     resolve_cancellation_request,
@@ -98,6 +99,7 @@ class ReservationPlayerSerializer(serializers.ModelSerializer):
             "payment_exempted_by",
             "payment_exempted_by_username",
             "payment_exempted_at",
+            "payment_exempted_by_dni",
         )
         read_only_fields = fields
 
@@ -221,6 +223,10 @@ class ReservationPlayerInputSerializer(serializers.Serializer):
     first_name = serializers.CharField(max_length=100)
     last_name = serializers.CharField(max_length=100)
     is_member = serializers.BooleanField()
+    dni = serializers.CharField(max_length=20, required=False, allow_blank=True, write_only=True)
+
+    def validate_dni(self, value):
+        return normalize_dni(value)
 
 
 class ReservationSerializer(serializers.ModelSerializer):
