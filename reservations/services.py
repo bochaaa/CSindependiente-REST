@@ -396,40 +396,60 @@ def check_overlap(
     ).exists()
 
 
+def get_recurring_class_occurrences(
+    target_date: date,
+    courts: list[Court],
+    exclude_rule_id: int | None = None,
+) -> list[tuple[RecurringReservationRule, datetime, datetime]]:
+    """Clases que las reglas activas ocupan en la fecha, esten o no generadas como reserva.
+
+    Una clase cancelada para esa fecha (por ejemplo, por feriado) libera el horario.
+    """
+    weekday = DAY_OF_WEEK_BY_INDEX[target_date.weekday()]
+    rules = RecurringReservationRule.objects.filter(
+        court__in=courts,
+        active=True,
+        start_date__lte=target_date,
+    ).filter(Q(end_date__isnull=True) | Q(end_date__gte=target_date))
+    if exclude_rule_id:
+        rules = rules.exclude(id=exclude_rule_id)
+    rules = [rule for rule in rules if weekday in rule.days_of_week]
+    if not rules:
+        return []
+
+    cancelled_occurrences = set(
+        Reservation.objects.filter(
+            recurring_rule__in=rules,
+            reservation_type=ReservationType.CLASS,
+            status=ReservationStatus.CANCELLED,
+            start_datetime__date=target_date,
+        ).values_list("recurring_rule_id", "court_id", "start_datetime")
+    )
+    occurrences = []
+    for rule in rules:
+        occurrence_start = combine_local_datetime(target_date, rule.start_time)
+        if (rule.id, rule.court_id, occurrence_start) in cancelled_occurrences:
+            continue
+        occurrence_end = occurrence_start + timedelta(minutes=CLASS_RESERVATION_MINUTES)
+        occurrences.append((rule, occurrence_start, occurrence_end))
+    return occurrences
+
+
 def check_recurring_rule_overlap(
     court: Court,
     start_datetime: datetime,
     end_datetime: datetime,
     exclude_rule_id: int | None = None,
 ) -> bool:
-    local_start = timezone.localtime(start_datetime)
-    local_end = timezone.localtime(end_datetime)
-    weekday = DAY_OF_WEEK_BY_INDEX[local_start.date().weekday()]
-    rules = RecurringReservationRule.objects.filter(
-        court=court,
-        active=True,
-        start_date__lte=local_start.date(),
-    ).filter(Q(end_date__isnull=True) | Q(end_date__gte=local_start.date()))
-    if exclude_rule_id:
-        rules = rules.exclude(id=exclude_rule_id)
-
-    for rule in rules:
-        if weekday not in rule.days_of_week:
-            continue
-        rule_end_time = _time_plus_class_duration(rule.start_time)
-        if rule.start_time < local_end.time() and rule_end_time > local_start.time():
-            occurrence_start = combine_local_datetime(local_start.date(), rule.start_time)
-            cancelled_occurrence_exists = Reservation.objects.filter(
-                court=court,
-                recurring_rule=rule,
-                reservation_type=ReservationType.CLASS,
-                start_datetime=occurrence_start,
-                status=ReservationStatus.CANCELLED,
-            ).exists()
-            if cancelled_occurrence_exists:
-                continue
-            return True
-    return False
+    occurrences = get_recurring_class_occurrences(
+        target_date=timezone.localtime(start_datetime).date(),
+        courts=[court],
+        exclude_rule_id=exclude_rule_id,
+    )
+    return any(
+        occurrence_start < end_datetime and occurrence_end > start_datetime
+        for _, occurrence_start, occurrence_end in occurrences
+    )
 
 
 def _time_plus_class_duration(start_time: time) -> time:
@@ -750,6 +770,8 @@ def generate_availability_for_date(target_date: date) -> dict:
             now + timedelta(minutes=SAME_DAY_RESERVATION_MIN_ADVANCE_MINUTES),
         )
 
+    recurring_occurrences = get_recurring_class_occurrences(target_date=target_date, courts=list(courts))
+
     response_courts = []
     for court in courts:
         busy_intervals: list[dict] = []
@@ -764,7 +786,12 @@ def generate_availability_for_date(target_date: date) -> dict:
             "reservation_type",
             "contact_name",
             "title",
+            "recurring_rule_id",
         )
+        generated_occurrences = {
+            (reservation["recurring_rule_id"], reservation["start_datetime"])
+            for reservation in reservations
+        }
         for reservation in reservations:
             start_datetime = reservation["start_datetime"]
             end_datetime = reservation["end_datetime"]
@@ -790,6 +817,25 @@ def generate_availability_for_date(target_date: date) -> dict:
                         "reservation_types": reservation_types,
                         "reservation_contact_names": reservation_contacts,
                         "class_titles": class_titles,
+                        "block_reasons": set(),
+                    }
+                )
+
+        # create_reservation tambien rechaza clases aun no generadas: deben verse ocupadas.
+        for rule, occurrence_start, occurrence_end in recurring_occurrences:
+            if rule.court_id != court.id or (rule.id, occurrence_start) in generated_occurrences:
+                continue
+            clamped_start = max(occurrence_start, opening_datetime)
+            clamped_end = min(occurrence_end, closing_datetime)
+            if clamped_start < clamped_end:
+                busy_intervals.append(
+                    {
+                        "start": clamped_start,
+                        "end": clamped_end,
+                        "reasons": {"RESERVATION"},
+                        "reservation_types": {ReservationType.CLASS},
+                        "reservation_contact_names": set(),
+                        "class_titles": {rule.title} if rule.title else set(),
                         "block_reasons": set(),
                     }
                 )

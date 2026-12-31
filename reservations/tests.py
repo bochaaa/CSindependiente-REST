@@ -1895,6 +1895,62 @@ class ReservationBusinessRulesTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(Reservation.objects.count(), 0)
 
+    def test_availability_shows_active_recurring_rule_without_generated_class_as_busy(self):
+        target_date = timezone.localdate() + timedelta(days=1)
+        other_court = Court.objects.create(name="Cancha 2", active=True)
+        RecurringReservationRule.objects.create(
+            court=self.court,
+            title="Clase Sin Generar",
+            days_of_week=[DayOfWeek.values[target_date.weekday()]],
+            start_time=time(hour=16, minute=0),
+            start_date=target_date,
+            active=True,
+            created_by=self.admin,
+        )
+        self.assertEqual(Reservation.objects.count(), 0)
+
+        response = self.client.get(f"{reverse('availability')}?date={target_date.isoformat()}")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        courts = {court["id"]: court for court in response.data["courts"]}
+        unavailable = courts[self.court.id]["unavailable_ranges"]
+        self.assertEqual(len(unavailable), 1)
+        self.assertEqual(unavailable[0]["start_time"], "16:00:00")
+        self.assertEqual(unavailable[0]["end_time"], "17:00:00")
+        self.assertEqual(unavailable[0]["reason"], "RESERVATION")
+        self.assertEqual(unavailable[0]["reservation_type"], ReservationType.CLASS)
+        self.assertEqual(unavailable[0]["class_title"], "Clase Sin Generar")
+        self.assertEqual(
+            [(item["start_time"], item["end_time"]) for item in courts[self.court.id]["available_ranges"]],
+            [("08:00:00", "16:00:00"), ("17:00:00", "23:00:00")],
+        )
+        self.assertEqual(courts[other_court.id]["unavailable_ranges"], [])
+
+    def test_availability_ignores_recurring_rule_outside_its_day_or_validity(self):
+        target_date = timezone.localdate() + timedelta(days=1)
+        day = DayOfWeek.values[target_date.weekday()]
+        other_day = DayOfWeek.values[(target_date.weekday() + 1) % 7]
+        common = {"court": self.court, "title": "Clase", "created_by": self.admin}
+        RecurringReservationRule.objects.create(
+            **common, days_of_week=[other_day], start_time=time(10), start_date=target_date, active=True
+        )
+        RecurringReservationRule.objects.create(
+            **common, days_of_week=[day], start_time=time(12), start_date=target_date, active=False
+        )
+        RecurringReservationRule.objects.create(
+            **common,
+            days_of_week=[day],
+            start_time=time(14),
+            start_date=target_date - timedelta(days=30),
+            end_date=target_date - timedelta(days=1),
+            active=True,
+        )
+
+        response = self.client.get(f"{reverse('availability')}?date={target_date.isoformat()}")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["courts"][0]["unavailable_ranges"], [])
+
     def test_recurring_rule_create_endpoint_generates_90_day_horizon(self):
         today = timezone.localdate()
         self.client.force_authenticate(user=self.admin)
